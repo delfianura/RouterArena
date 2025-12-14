@@ -15,6 +15,8 @@ import sys
 import logging
 import datetime
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, List, Optional
 
 # Add parent directory to path for imports
@@ -149,14 +151,18 @@ def save_predictions_file(
     logger.debug(f"Saved predictions to {prediction_path}")
 
 
-def process_router_predictions(router_name: str) -> None:
+def process_router_predictions(router_name: str, num_workers: int = 4, save_interval: int = 50) -> None:
     """
     Process router predictions by making LLM calls for each entry.
+    Uses multi-threading for parallel processing.
 
     Args:
         router_name: Name of the router
+        num_workers: Number of worker threads for parallel processing (default: 4)
+        save_interval: Number of entries to process before saving (default: 50)
     """
     logger.info(f"Starting LLM inference for router: {router_name}")
+    logger.info(f"Using {num_workers} worker threads for parallel processing")
 
     # Load predictions
     predictions = load_predictions_file(router_name)
@@ -164,8 +170,12 @@ def process_router_predictions(router_name: str) -> None:
     # Create backup of original predictions file
     save_predictions_file(predictions, router_name, create_backup=True)
 
-    # Initialize model inference
+    # Initialize model inference (shared across threads)
     model_inferencer = ModelInference()
+
+    # Thread-safe statistics tracking
+    stats_lock = threading.Lock()
+    save_lock = threading.Lock()
 
     # Statistics
     total = len(predictions)
@@ -173,199 +183,249 @@ def process_router_predictions(router_name: str) -> None:
     cached_count = 0
     successful_count = 0
     failed_count = 0
+    processed_count = 0
 
     start_time = datetime.datetime.now()
 
-    # Process each prediction
-    for i, prediction in enumerate(predictions):
-        global_index = prediction.get("global index") or prediction.get("global_index")
-        prompt = prediction.get("prompt", "")
-        model_name = prediction.get("prediction", "")
-        existing_result = prediction.get("generated_result")
-
-        if not global_index:
-            logger.warning(f"Skipping entry {i + 1}: missing global_index")
-            continue
-
-        if not prompt:
-            logger.warning(
-                f"Skipping entry {i + 1} (global_index: {global_index}): missing prompt"
-            )
-            continue
-
-        if not model_name:
-            logger.warning(
-                f"Skipping entry {i + 1} (global_index: {global_index}): missing prediction/model name"
-            )
-            continue
-
-        # Skip if already has a successful result
-        if existing_result and isinstance(existing_result, dict):
-            if existing_result.get("success", False):
-                logger.debug(
-                    f"⏭️  Skipping {global_index}: already has successful generated_result"
-                )
-                skipped_count += 1
-                continue
-
-        # Convert to universal model name for cache lookup and llm_selected field
-        # Note: We'll use original model_name for inference (like pipeline.py does)
+    def process_single_prediction(i: int, prediction: Dict[str, Any]) -> bool:
+        """
+        Process a single prediction task.
+        
+        Args:
+            i: Index in predictions list
+            prediction: The prediction dictionary to process (modifies in-place)
+            
+        Returns:
+            bool: True if processing succeeded, False otherwise
+        """
+        nonlocal skipped_count, cached_count, successful_count, failed_count, processed_count
         try:
-            universal_model_name = ModelNameManager.get_universal_name(model_name)
-        except Exception as e:
-            logger.error(
-                f"Error converting model name '{model_name}' to universal name: {e}\n"
-                f"Make sure the model is in universal_model_names.py"
-            )
-            failed_count += 1
-            continue
+            global_index = prediction.get("global index") or prediction.get("global_index")
+            prompt = prediction.get("prompt", "")
+            model_name = prediction.get("prediction", "")
+            existing_result = prediction.get("generated_result")
 
-        logger.info(
-            f"Processing {i + 1}/{total} | Global Index: {global_index} | "
-            f"Model: {universal_model_name}"
-        )
+            if not global_index:
+                logger.warning(f"Skipping entry {i + 1}: missing global_index")
+                return False
 
-        # Check for cached result
-        cached_result = find_cached_result(global_index, universal_model_name)
-
-        if cached_result:
-            logger.info(
-                f"✓ Using cached result for {global_index} (model: {universal_model_name})"
-            )
-            result_entry = cached_result
-            cached_count += 1
-        else:
-            # Make API call
-            logger.info(
-                f"🔄 Making API call for {global_index} (model: {universal_model_name})"
-            )
-            inference_start = datetime.datetime.now()
-
-            try:
-                # Use original model_name for inference (like pipeline.py does)
-                # The ModelInference class expects model names that match its provider mapping
-                # If model_name fails, try universal_model_name as fallback
-                try:
-                    inference_result = model_inferencer.infer(model_name, prompt)
-                except ValueError as ve:
-                    # If original name not recognized, try universal name
-                    if "not found in model_to_provider" in str(ve):
-                        logger.warning(
-                            f"Original model name '{model_name}' not recognized, "
-                            f"trying universal name '{universal_model_name}'"
-                        )
-                        inference_result = model_inferencer.infer(
-                            universal_model_name, prompt
-                        )
-                    else:
-                        raise
-                inference_duration = (
-                    datetime.datetime.now() - inference_start
-                ).total_seconds()
-
-                # Create result entry matching cached_results golden standard structure
-                # Use universal_model_name for llm_selected to match cache structure
-                result_entry = {
-                    "global_index": global_index,
-                    "question": prompt,
-                    "llm_selected": universal_model_name,  # Use universal for consistency
-                    "generated_answer": inference_result.get("response", ""),
-                    "token_usage": inference_result.get(
-                        "token_usage",
-                        {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
-                    ),
-                    "success": inference_result.get("success", False),
-                    "provider": inference_result.get("provider", "unknown"),
-                    "error": inference_result.get("error", None)
-                    if not inference_result.get("success", False)
-                    else None,
-                    "batch_size": None,  # Match pipeline.py structure
-                    "batch_number": None,
-                    "batch_index": None,
-                    "processing_mode": "individual",
-                    "evaluation_result": None,  # Will be filled by evaluation step
-                }
-
-                if result_entry["success"]:
-                    token_usage = result_entry["token_usage"]
-                    logger.info(
-                        f"✅ {global_index} | {result_entry['provider']} | "
-                        f"Duration: {inference_duration:.2f}s | "
-                        f"Tokens: {token_usage.get('input_tokens', 0)}/"
-                        f"{token_usage.get('output_tokens', 0)}/"
-                        f"{token_usage.get('total_tokens', 0)}"
-                    )
-                    successful_count += 1
-                else:
-                    error_msg = result_entry.get("error", "Unknown error")
-                    logger.error(
-                        f"❌ {global_index} | {result_entry['provider']} | "
-                        f"Duration: {inference_duration:.2f}s | Error: {error_msg}"
-                    )
-                    failed_count += 1
-
-                # Save to cached results
-                save_to_cached_results(result_entry, universal_model_name)
-
-            except Exception as e:
-                inference_duration = (
-                    datetime.datetime.now() - inference_start
-                ).total_seconds()
-                logger.error(
-                    f"💥 EXCEPTION | Global Index: {global_index} | "
-                    f"Duration: {inference_duration:.2f}s | Error: {str(e)}"
+            if not prompt:
+                logger.warning(
+                    f"Skipping entry {i + 1} (global_index: {global_index}): missing prompt"
                 )
-                failed_count += 1
+                return False
 
-                # Create failed result entry matching cached_results golden standard structure
-                result_entry = {
-                    "global_index": global_index,
-                    "question": prompt,
-                    "llm_selected": universal_model_name,  # Use universal for consistency
-                    "generated_answer": "",
-                    "token_usage": {
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "total_tokens": 0,
-                    },
-                    "success": False,
-                    "provider": "unknown",
-                    "error": str(e),
-                    "batch_size": None,  # Match pipeline.py structure
-                    "batch_number": None,
-                    "batch_index": None,
-                    "processing_mode": "individual",
-                    "evaluation_result": None,
-                }
+            if not model_name:
+                logger.warning(
+                    f"Skipping entry {i + 1} (global_index: {global_index}): missing prediction/model name"
+                )
+                return False
 
-                # Save failed result to cache
-                save_to_cached_results(result_entry, universal_model_name)
+            # Skip if already has a successful result
+            if existing_result and isinstance(existing_result, dict):
+                if existing_result.get("success", False):
+                    logger.debug(
+                        f"⏭️  Skipping {global_index}: already has successful generated_result"
+                    )
+                    with stats_lock:
+                        skipped_count += 1
+                    return True
 
-        # Update prediction entry with generated_result
-        # Store the generated_answer and success status
-        prediction["generated_result"] = {
-            "generated_answer": result_entry.get("generated_answer", ""),
-            "success": result_entry.get("success", False),
-            "token_usage": result_entry.get("token_usage", {}),
-            "provider": result_entry.get("provider", "unknown"),
-            "error": result_entry.get("error", None),
+            # Convert to universal model name for cache lookup and llm_selected field
+            # Note: We'll use original model_name for inference (like pipeline.py does)
+            try:
+                universal_model_name = ModelNameManager.get_universal_name(model_name)
+            except Exception as e:
+                logger.error(
+                    f"Error converting model name '{model_name}' to universal name: {e}\n"
+                    f"Make sure the model is in universal_model_names.py"
+                )
+                with stats_lock:
+                    failed_count += 1
+                return False
+
+            logger.info(
+                f"Processing {i + 1}/{total} | Global Index: {global_index} | "
+                f"Model: {universal_model_name}"
+            )
+
+            # Check for cached result
+            cached_result = find_cached_result(global_index, universal_model_name)
+
+            if cached_result:
+                logger.info(
+                    f"✓ Using cached result for {global_index} (model: {universal_model_name})"
+                )
+                result_entry = cached_result
+                with stats_lock:
+                    cached_count += 1
+            else:
+                # Make API call
+                logger.info(
+                    f"🔄 Making API call for {global_index} (model: {universal_model_name})"
+                )
+                inference_start = datetime.datetime.now()
+
+                try:
+                    # Use original model_name for inference (like pipeline.py does)
+                    # The ModelInference class expects model names that match its provider mapping
+                    # If model_name fails, try universal_model_name as fallback
+                    try:
+                        inference_result = model_inferencer.infer(model_name, prompt)
+                    except ValueError as ve:
+                        # If original name not recognized, try universal name
+                        if "not found in model_to_provider" in str(ve):
+                            logger.warning(
+                                f"Original model name '{model_name}' not recognized, "
+                                f"trying universal name '{universal_model_name}'"
+                            )
+                            inference_result = model_inferencer.infer(
+                                universal_model_name, prompt
+                            )
+                        else:
+                            raise
+                    inference_duration = (
+                        datetime.datetime.now() - inference_start
+                    ).total_seconds()
+
+                    # Create result entry matching cached_results golden standard structure
+                    # Use universal_model_name for llm_selected to match cache structure
+                    result_entry = {
+                        "global_index": global_index,
+                        "question": prompt,
+                        "llm_selected": universal_model_name,  # Use universal for consistency
+                        "generated_answer": inference_result.get("response", ""),
+                        "token_usage": inference_result.get(
+                            "token_usage",
+                            {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                        ),
+                        "success": inference_result.get("success", False),
+                        "provider": inference_result.get("provider", "unknown"),
+                        "error": inference_result.get("error", None)
+                        if not inference_result.get("success", False)
+                        else None,
+                        "batch_size": None,  # Match pipeline.py structure
+                        "batch_number": None,
+                        "batch_index": None,
+                        "processing_mode": "individual",
+                        "evaluation_result": None,  # Will be filled by evaluation step
+                    }
+
+                    if result_entry["success"]:
+                        token_usage = result_entry["token_usage"]
+                        logger.info(
+                            f"✅ {global_index} | {result_entry['provider']} | "
+                            f"Duration: {inference_duration:.2f}s | "
+                            f"Tokens: {token_usage.get('input_tokens', 0)}/"
+                            f"{token_usage.get('output_tokens', 0)}/"
+                            f"{token_usage.get('total_tokens', 0)}"
+                        )
+                        with stats_lock:
+                            successful_count += 1
+                    else:
+                        error_msg = result_entry.get("error", "Unknown error")
+                        logger.error(
+                            f"❌ {global_index} | {result_entry['provider']} | "
+                            f"Duration: {inference_duration:.2f}s | Error: {error_msg}"
+                        )
+                        with stats_lock:
+                            failed_count += 1
+
+                    # Save to cached results
+                    save_to_cached_results(result_entry, universal_model_name)
+
+                except Exception as e:
+                    inference_duration = (
+                        datetime.datetime.now() - inference_start
+                    ).total_seconds()
+                    logger.error(
+                        f"💥 EXCEPTION | Global Index: {global_index} | "
+                        f"Duration: {inference_duration:.2f}s | Error: {str(e)}"
+                    )
+                    with stats_lock:
+                        failed_count += 1
+
+                    # Create failed result entry matching cached_results golden standard structure
+                    result_entry = {
+                        "global_index": global_index,
+                        "question": prompt,
+                        "llm_selected": universal_model_name,  # Use universal for consistency
+                        "generated_answer": "",
+                        "token_usage": {
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "total_tokens": 0,
+                        },
+                        "success": False,
+                        "provider": "unknown",
+                        "error": str(e),
+                        "batch_size": None,  # Match pipeline.py structure
+                        "batch_number": None,
+                        "batch_index": None,
+                        "processing_mode": "individual",
+                        "evaluation_result": None,
+                    }
+
+                    # Save failed result to cache
+                    save_to_cached_results(result_entry, universal_model_name)
+
+            # Update prediction entry with generated_result
+            # Store the generated_answer and success status
+            prediction["generated_result"] = {
+                "generated_answer": result_entry.get("generated_answer", ""),
+                "success": result_entry.get("success", False),
+                "token_usage": result_entry.get("token_usage", {}),
+                "provider": result_entry.get("provider", "unknown"),
+                "error": result_entry.get("error", None),
+            }
+
+            with stats_lock:
+                processed_count += 1
+
+            # Save predictions incrementally at save_interval
+            if processed_count % save_interval == 0:
+                with save_lock:
+                    save_predictions_file(predictions, router_name, create_backup=False)
+                    logger.info(f"💾 Saved progress at {processed_count} processed entries")
+
+            # Progress update every 10 items
+            if processed_count % 10 == 0:
+                elapsed_time = (datetime.datetime.now() - start_time).total_seconds() / 60
+                with stats_lock:
+                    logger.info(
+                        f"Progress: {processed_count}/{total} processed | "
+                        f"Skipped: {skipped_count} | Cached: {cached_count} | "
+                        f"Success: {successful_count} | Failed: {failed_count} | "
+                        f"Elapsed: {elapsed_time:.1f}min"
+                    )
+
+            return True
+
+        except Exception as e:
+            logger.error(f"Error processing entry {i + 1}: {e}")
+            return False
+
+    # Prepare tasks for parallel processing
+    tasks = [(i, prediction) for i, prediction in enumerate(predictions)]
+
+    # Process tasks in parallel using ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=num_workers) as executor:
+        # Submit all tasks
+        future_to_task = {
+            executor.submit(process_single_prediction, i, prediction): (i, prediction)
+            for i, prediction in tasks
         }
 
-        # Save predictions incrementally after each query (no backup needed)
-        save_predictions_file(predictions, router_name, create_backup=False)
+        # Process completed tasks
+        for future in as_completed(future_to_task):
+            try:
+                future.result()  # This will raise any exceptions that occurred
+            except Exception as e:
+                i, _ = future_to_task[future]
+                logger.error(f"Task at index {i} failed with exception: {e}")
 
-        # Progress update every 10 items
-        if (i + 1) % 10 == 0:
-            elapsed_time = (datetime.datetime.now() - start_time).total_seconds() / 60
-            logger.info(
-                f"Progress: {i + 1}/{total} processed | "
-                f"Skipped: {skipped_count} | Cached: {cached_count} | "
-                f"Success: {successful_count} | Failed: {failed_count} | "
-                f"Elapsed: {elapsed_time:.1f}min"
-            )
-
-        # Small delay to avoid rate limiting
-        time.sleep(0.3)
+    # Final save
+    save_predictions_file(predictions, router_name, create_backup=False)
 
     # Final summary
     end_time = datetime.datetime.now()

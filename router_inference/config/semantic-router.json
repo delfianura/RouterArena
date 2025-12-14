@@ -1,0 +1,10 @@
+{
+    "pipeline_params": {
+        "router_name": "semantic-router",
+        "models": [
+            "gpt-4.1-nano",
+            "gpt-4.1-mini",
+            "gpt-4.1"
+        ]
+    }
+}

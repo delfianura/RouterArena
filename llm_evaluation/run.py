@@ -100,17 +100,18 @@ def compute_arena_score(cost, accuracy, beta=0.1, c_max=200, c_min=0.0044):
     return S
 
 
-def load_predictions_file(router_name: str) -> List[Dict[str, Any]]:
+def load_predictions_file(router_name: str, batch_size: int = 100):
     """
-    Load router predictions from JSON file.
+    Load router predictions from JSONL file in batches (streaming, memory-efficient).
 
     Args:
         router_name: Name of the router
+        batch_size: Number of predictions to load at once (default: 100)
 
-    Returns:
-        List of prediction dictionaries
+    Yields:
+        List of prediction dictionaries (batch)
     """
-    prediction_path = f"./router_inference/predictions/{router_name}.json"
+    prediction_path = f"./router_inference/predictions/{router_name}.jsonl"
 
     if not os.path.exists(prediction_path):
         raise FileNotFoundError(
@@ -118,41 +119,96 @@ def load_predictions_file(router_name: str) -> List[Dict[str, Any]]:
             f"Please create the prediction file first."
         )
 
-    with open(prediction_path, "r", encoding="utf-8") as f:
-        predictions = json.load(f)
+    logger.info(f"Loading predictions from {prediction_path} in batches of {batch_size}")
 
-    logger.info(f"Loaded {len(predictions)} predictions from {prediction_path}")
-    return predictions
+    batch = []
+    batch_count = 0
+    total_lines = 0
+
+    with open(prediction_path, "r", encoding="utf-8") as f:
+        for line_num, raw_line in enumerate(f, 1):
+            line = raw_line.strip()
+            if not line:  # Skip empty lines
+                continue
+
+            try:
+                prediction = json.loads(line)
+                batch.append(prediction)
+                total_lines += 1
+                
+                # Yield batch when it reaches batch_size
+                if len(batch) >= batch_size:
+                    batch_count += 1
+                    logger.debug(f"Yielding batch {batch_count} with {len(batch)} predictions")
+                    yield batch
+                    batch = []  # Clear batch for next iteration
+                    
+                    # Force garbage collection periodically
+                    if batch_count % 10 == 0:
+                        import gc
+                        gc.collect()
+                        
+            except json.JSONDecodeError as e:
+                logger.error(f"Error parsing JSON on line {line_num}: {e}")
+                logger.error(f"Line content: {line[:100]}...")
+                raise
+    
+    # Yield remaining predictions in the last batch
+    if batch:
+        batch_count += 1
+        logger.debug(f"Yielding final batch {batch_count} with {len(batch)} predictions")
+        yield batch
+    
+    logger.info(f"Total predictions loaded: {total_lines} in {batch_count} batches")
 
 
 def load_predictions_from_path(path: str) -> List[Dict[str, Any]]:
     """
     Load predictions directly from an absolute or relative file path.
+    Supports both JSON and JSONL formats.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(f"Prediction file not found: {path}")
 
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    # Detect file format by extension
+    if path.endswith('.jsonl'):
+        # JSONL format - read line by line
+        predictions = []
+        with open(path, "r", encoding="utf-8") as f:
+            for line_num, raw_line in enumerate(f, 1):
+                line = raw_line.strip()
+                if not line:  # Skip empty lines
+                    continue
+                try:
+                    predictions.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    logger.error(f"Error parsing JSON on line {line_num}: {e}")
+                    raise
+        return predictions
+    else:
+        # Regular JSON format
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
 
 
 def save_predictions_file(predictions: List[Dict[str, Any]], router_name: str) -> None:
     """
-    Save predictions back to file.
+    Save predictions back to JSONL file (memory-efficient).
 
     Args:
         predictions: List of prediction dictionaries
         router_name: Name of the router
     """
-    prediction_path = f"./router_inference/predictions/{router_name}.json"
+    prediction_path = f"./router_inference/predictions/{router_name}.jsonl"
 
     # Create directory if it doesn't exist
     os.makedirs(os.path.dirname(prediction_path), exist_ok=True)
 
     with open(prediction_path, "w", encoding="utf-8") as f:
-        json.dump(predictions, f, ensure_ascii=False, indent=2)
+        for prediction in predictions:
+            f.write(json.dumps(prediction, ensure_ascii=False) + "\n")
 
-    logger.debug(f"Saved predictions to {prediction_path}")
+    logger.debug(f"Saved {len(predictions)} predictions to {prediction_path}")
 
 
 def load_ground_truth_dataset(split: str) -> Dict[str, Dict[str, Any]]:
@@ -395,8 +451,10 @@ def process_router_predictions(
     logger.info(f"Starting LLM evaluation for router: {router_name} (split: {split})")
     logger.info(f"Using {num_workers} worker threads for parallel processing")
 
-    # Load predictions
-    predictions = load_predictions_file(router_name)
+    # Load predictions (flatten batches from generator)
+    predictions = []
+    for batch in load_predictions_file(router_name):
+        predictions.extend(batch)
 
     # Separate regular and optimality entries
     regular_predictions = [p for p in predictions if not p.get("for_optimality", False)]

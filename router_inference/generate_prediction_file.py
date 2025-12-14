@@ -24,6 +24,7 @@ from typing import Dict, Any, List
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../")))
 
 from router_inference.router import ExampleRouter, BaseRouter
+from router_inference.router.semantic_router_impl import SemanticRouterImpl
 
 # Dataset file paths
 DATASET_PATHS = {
@@ -65,6 +66,7 @@ def generate_predictions(
     model_pool: List[str],
     split: str,
     include_optimality: bool = True,
+    max_workers: int = 16,  # New parameter for thread pool size
 ) -> List[Dict[str, Any]]:
     """
     Generate predictions using the router, optionally including optimality entries.
@@ -82,6 +84,7 @@ def generate_predictions(
         model_pool: List of all models in the router's pool
         split: Dataset split ("sub_10", "full", or "robustness")
         include_optimality: Whether to include optimality entries (default: True for supported splits)
+        max_workers: Number of worker threads for parallel processing (default: 16)
 
     Returns:
         List of prediction dictionaries including optimality entries when applicable
@@ -98,9 +101,7 @@ def generate_predictions(
         try:
             sub10_dataset = load_dataset("sub_10")
             sub10_indices = {entry.get("global index") for entry in sub10_dataset}
-            print(
-                f"  Loaded {len(sub10_indices)} sub_10 indices for optimality calculation"
-            )
+            print(f"  Loaded {len(sub10_indices)} sub_10 indices for optimality calculation")
         except Exception as e:
             print(f"  Warning: Could not load sub_10 dataset: {e}")
             print("  Optimality entries will not be generated")
@@ -109,20 +110,21 @@ def generate_predictions(
     # Track selected models for sub_10 entries
     sub10_selected_models = {}  # {global_index: (selected_model, prompt)}
 
-    # Generate regular entries for all queries
-    for entry in dataset:
+    # Process a single entry
+    def process_entry(entry):
         global_index = entry.get("global index")
         prompt = entry.get("prompt_formatted") or entry.get("prompt")
+        sub10_info = None
 
         if not global_index or not prompt:
-            continue
+            return None, None
 
-        # Use the router to get prediction (validation is handled by BaseRouter)
+        # Use the router to get prediction
         selected_model = router.get_prediction(prompt)
 
-        # Track selected model for sub_10 entries (for optimality generation)
+        # Track selected model for sub_10 entries
         if global_index in sub10_indices:
-            sub10_selected_models[global_index] = (selected_model, prompt)
+            sub10_info = (selected_model, prompt, global_index)
 
         # Create prediction entry
         prediction_entry = {
@@ -132,31 +134,51 @@ def generate_predictions(
             "generated_result": None,
             "cost": None,
             "accuracy": None,
-            "for_optimality": False,  # Regular entry
+            "for_optimality": False,
         }
 
-        predictions.append(prediction_entry)
+        return prediction_entry, sub10_info
+
+    # Process entries in parallel
+    import concurrent.futures
+    from tqdm import tqdm
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        # Submit all tasks
+        futures = [executor.submit(process_entry, entry) for entry in dataset]
+
+        # Collect results with progress bar
+        for future in tqdm(concurrent.futures.as_completed(futures),
+                         total=len(dataset),
+                         desc="Routing dataset",
+                         unit="entry"):
+            try:
+                pred_entry, sub10_info = future.result()
+                if pred_entry is not None:
+                    predictions.append(pred_entry)
+                if sub10_info is not None:
+                    selected_model, prompt, global_index = sub10_info
+                    sub10_selected_models[global_index] = (selected_model, prompt)
+            except Exception as e:
+                print(f"Error processing entry: {e}")
 
     # Generate optimality entries for sub_10 queries
     if include_optimality and sub10_selected_models:
-        print(
-            f"\n  Generating optimality entries for {len(sub10_selected_models)} sub_10 queries..."
-        )
+        print(f"\n  Generating optimality entries for {len(sub10_selected_models)} sub_10 queries...")
         optimality_count = 0
 
         for global_index, (selected_model, prompt) in sub10_selected_models.items():
-            # Generate entries for all OTHER models in pool
             other_models = [m for m in model_pool if m != selected_model]
 
             for model in other_models:
                 optimality_entry = {
                     "global index": global_index,
                     "prompt": prompt,
-                    "prediction": model,  # Other model, not the one router selected
+                    "prediction": model,
                     "generated_result": None,
                     "cost": None,
                     "accuracy": None,
-                    "for_optimality": True,  # Flag for optimality calculation
+                    "for_optimality": True,
                 }
                 predictions.append(optimality_entry)
                 optimality_count += 1
@@ -167,7 +189,6 @@ def generate_predictions(
         )
 
     return predictions
-
 
 def save_predictions(
     predictions: List[Dict[str, Any]], router_name: str, split: str
@@ -230,7 +251,11 @@ def main():
     print("\n[1] Initializing router...")
 
     ## You should replace ExampleRouter with your own router implementation.
-    router = ExampleRouter(args.router_name)
+    # Use SemanticRouterImpl for semantic-router, otherwise use ExampleRouter
+    if args.router_name == "semantic-router":
+        router = SemanticRouterImpl(args.router_name)
+    else:
+        router = ExampleRouter(args.router_name)
 
     print(f"✓ Router initialized: {router.router_name}")
     print(f"  Available models: {', '.join(router.models)}")
